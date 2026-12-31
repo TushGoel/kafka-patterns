@@ -105,7 +105,7 @@ class LLMEventStream:
             input_tokens=850,
             output_tokens=320,
             latency_ms=1240,
-            caller_id="oncall-triage-agent",
+            caller_id="support-agent",
             cost_usd=0.0035,
             trace_id="span-abc123",
         )

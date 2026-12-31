@@ -1,14 +1,16 @@
 # kafka-patterns
 
 ![CI](https://github.com/TushGoel/kafka-patterns/actions/workflows/ci.yml/badge.svg)
-![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![Python](https://img.shields.io/badge/python-3.12-blue)
 ![Go](https://img.shields.io/badge/go-1.21%2B-blue)
 ![Tests](https://img.shields.io/badge/tests-68%20passing-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-Production Kafka patterns in **Python and Go** — from reliable producer to LLM inference telemetry streaming and real-time anomaly detection.
+Kafka patterns in **Python and Go** — from reliable producer to LLM inference telemetry streaming and real-time anomaly detection.
 
-Patterns built for the failure modes real Kafka deployments hit in production — delivery guarantees, poison-pill isolation, rebalance-safe autoscaling, and cost-aware LLM provider routing.
+The producer, consumer, transactional and schema-registry classes are in-memory simulations: no Kafka client is imported, and the real `confluent_kafka` / `confluent-kafka-go` calls are shown inline as comments where they would go. The tests exercise the simulated control flow.
+
+Patterns built around common Kafka failure modes — delivery guarantees, poison-pill isolation, lag-based autoscaling with slow scale-down to limit rebalances, and cost-aware LLM provider routing.
 
 ---
 
@@ -18,7 +20,7 @@ Patterns built for the failure modes real Kafka deployments hit in production �
 |---|---|
 | **Problem** | At-least-once delivery creates duplicates. Auto-commit loses messages on crash. No DLQ means one bad message blocks an entire partition indefinitely. |
 | **Solution** | Three composable patterns: idempotent producer with delivery confirmation, consumer group with manual offset commit + retry, and transactional exactly-once for critical paths. |
-| **Impact** | Zero message loss, no duplicate side effects, poison pill messages routed to DLQ instead of blocking consumption. |
+| **What it shows** | Where message loss and duplicates come from, and the config and control flow that prevent them: commit only after success, retry with backoff, and flag messages for a DLQ after retries instead of blocking the partition. |
 
 ---
 
@@ -30,15 +32,32 @@ graph TD
     B --> C[(Kafka Topic\npartitioned · replicated)]
 
     C --> D[ConsumerGroup\nmanual offset commit\nretry + backoff]
-    D -->|success| E[✅ Commit offset\nmessage processed]
-    D -->|fail after retries| F[DLQ Topic\npoison pill isolated]
+    D -->|success| E[Commit offset\nsimulated: commit call is commented out]
+    D -->|fail after retries| F[DLQ Topic\nresult flagged routed_to_dlq\nDLQ produce not implemented]
 
-    subgraph Exactly_Once
-        G[ExactlyOnceProcessor\ntransactional producer\natomic process + commit]
+    subgraph Exactly_Once ["Exactly-once — simulated"]
+        G[ExactlyOnceProcessor\ntransaction calls commented out\nruns the transform only]
     end
 
-    C --> G --> H[(Output Topic\nno duplicates guaranteed)]
+    C -.-> G -.-> H[(Output Topic\natomic visibility once\ntransactions are wired in)]
+
+    subgraph LLM_Telemetry ["LLM telemetry"]
+        L[LLMInvocationEvent] --> M[LLMEventStream\nSchemaRegistry validate]
+        L --> N[InferenceMonitor\np95 latency · error rate · caller cost]
+        L --> O[CostRouter\nprimary / fallback with hysteresis]
+    end
+    M -->|topic llm-invocations| B
+
+    subgraph Ops
+        P[LagMonitor\nconsumer_lag.py · lag thresholds]
+        Q[k8s HPA\nexternal metric kafka_consumergroup_group_lag\nmetrics adapter not included] --> R[Consumer Deployment]
+    end
+
+    B -.->|span kafka.produce| T[OpenTelemetry tracer\nexporter set by the caller]
+    D -.->|span kafka.consume| T
 ```
+
+`InferenceMonitor` and `CostRouter` are fed `LLMInvocationEvent` objects directly; nothing in the repo consumes them from the topic. `LagMonitor` and the HPA use the same lag signal but are not connected to each other.
 
 ---
 
@@ -65,7 +84,7 @@ assert report.succeeded   # confirmed by broker, not fire-and-forget
 print(f"Delivered to partition {report.partition} offset {report.offset}")
 ```
 
-**Why `acks=all`:** With `acks=1` (default), the leader acknowledges before replication. If the leader fails before replication, data is lost. `acks=all` waits for all in-sync replicas — zero data loss.
+**Why `acks=all`:** With `acks=1`, the leader acknowledges before replication (the Java client defaulted to `acks=1` before Kafka 3.0; 3.0+ defaults to `acks=all`). If the leader fails before replication, data is lost. `acks=all` waits for all in-sync replicas.
 
 ---
 
@@ -91,48 +110,12 @@ group = ConsumerGroup(
 )
 group.run()
 print(group.stats())
-# {'total': 1000, 'succeeded': 998, 'failed': 2, 'dlq_routed': 2}
+# {'total': 0, 'succeeded': 0, 'failed': 0, 'dlq_routed': 0}
 ```
+
+In this repo `run()` holds the `confluent_kafka` poll → process → commit loop as comments and returns without polling, so the stats above are what the snippet prints. The tests drive the retry/DLQ logic through `_process_with_retry()`.
 
 **Why manual commit:** Auto-commit advances the offset on a timer regardless of whether processing succeeded. With manual commit, if your process crashes mid-message, the offset stays at the failed message — it's reprocessed on restart. No data loss.
-
----
-
-### 4. LLM Inference Event Streaming
-
-```python
-from python.patterns.llm_event_stream import LLMInvocationEvent, LLMEventStream
-from python.patterns.inference_monitor import InferenceMonitor
-
-stream = LLMEventStream(bootstrap_servers="localhost:9092")
-monitor = InferenceMonitor(latency_slo_ms=2000, error_rate_threshold=0.05)
-
-# After every LLM API call — stream the telemetry event
-event = LLMInvocationEvent(
-    model="claude-3-5-sonnet", provider="bedrock",
-    input_tokens=850, output_tokens=320,
-    latency_ms=1240, caller_id="oncall-triage-agent",
-    cost_usd=0.0035, trace_id="span-abc123",
-)
-stream.publish(event)
-
-# Consumer-side: detect anomalies in real time
-anomalies = monitor.process(event)
-for a in anomalies:
-    if a.severity == "PAGE":
-        alert_oncall(str(a))
-# [PAGE] LATENCY_SLO bedrock/claude-3-5-sonnet: p95=4200ms exceeds SLO 2000ms
-
-# Cost visibility per caller
-print(stream.stats())
-# {'total_events': 247, 'total_cost_usd': 0.8645, 'avg_latency_ms': 1340.2}
-
-# Identify degraded provider for rerouting
-slow = monitor.slowest_provider()
-# "openai/gpt-4o" — route away until recovered
-```
-
-**Why stream LLM telemetry:** At millions of calls/day, batch analytics are too slow for incident response. Streaming every invocation enables p95 latency SLOs (page before users notice), per-caller cost enforcement, and provider health monitoring — all in real time.
 
 ---
 
@@ -152,10 +135,51 @@ processor = ExactlyOnceProcessor(
     transform=lambda msg: {**msg, "processed": True, "fee": msg["amount"] * 0.02},
 )
 count = processor.process_batch(messages)
-# Output messages are invisible until transaction commits — no partial writes
+# Simulated: returns len(messages) after running the transform. The transactional
+# calls (begin / produce / send_offsets_to_transaction / commit / abort) are shown
+# as comments in exactly_once.py. Once wired in, output messages stay invisible to
+# read_committed consumers until the transaction commits.
 ```
 
 **When to use:** Payment processing, inventory updates, anything where duplicate processing causes real-world harm. Cost: meaningfully lower throughput than at-least-once. Use only when idempotent consumers aren't possible.
+
+---
+
+### 4. LLM Inference Event Streaming
+
+```python
+from python.patterns.llm_event_stream import LLMInvocationEvent, LLMEventStream
+from python.patterns.inference_monitor import InferenceMonitor
+
+stream = LLMEventStream(bootstrap_servers="localhost:9092")
+monitor = InferenceMonitor(latency_slo_ms=2000, error_rate_threshold=0.05)
+
+# After every LLM API call — stream the telemetry event
+event = LLMInvocationEvent(
+    model="claude-3-5-sonnet", provider="bedrock",
+    input_tokens=850, output_tokens=320,
+    latency_ms=1240, caller_id="support-agent",
+    cost_usd=0.0035, trace_id="span-abc123",
+)
+stream.publish(event)   # True
+
+# Consumer-side: detect anomalies in real time
+anomalies = monitor.process(event)   # [] — the latency check needs >= 10 events
+for a in anomalies:
+    if a.severity == "PAGE":
+        alert_oncall(str(a))
+# After 10 events at 4200ms, str(a) is:
+# [PAGE] LATENCY_SLO bedrock/claude-3-5-sonnet: p95=4200ms exceeds SLO 2000ms
+
+print(stream.stats())
+# {'total_events': 1, 'total_cost_usd': 0.0035, 'total_tokens': 1170, 'avg_latency_ms': 1240.0, 'models': ['claude-3-5-sonnet']}
+
+# Highest-p95 provider/model — reroute candidate
+slow = monitor.slowest_provider()
+# 'bedrock/claude-3-5-sonnet'
+```
+
+**Why stream LLM telemetry:** At high call volume, batch analytics are too slow for incident response. Streaming every invocation enables p95 latency SLOs (page before users notice), per-caller cost alerts, and provider health monitoring — all in real time. The per-caller cost check is a `WARN` when a caller's cumulative spend passes `cost_per_caller_limit`; there is no time window.
 
 ---
 
@@ -239,6 +263,7 @@ for event in consume_llm_invocations():
     # in too, so recovery can be detected without fully committing first.
 
 print(router.summary())
+# (illustrative — after one switch)
 # {'active_provider': 'openai', 'primary': 'bedrock', 'fallback': 'openai',
 #  'switch_count': 1, 'last_switch_reason': 'bedrock breached SLO 3 times in a row'}
 ```

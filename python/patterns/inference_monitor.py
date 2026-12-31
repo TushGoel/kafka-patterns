@@ -90,7 +90,7 @@ class InferenceMonitor:
         self,
         latency_slo_ms: float = 2000.0,     # p95 SLO
         error_rate_threshold: float = 0.05,  # 5% error rate
-        cost_per_caller_limit: float = 10.0, # $10/hour per caller
+        cost_per_caller_limit: float = 10.0, # cumulative $ per caller (no time window)
     ) -> None:
         self.latency_slo_ms = latency_slo_ms
         self.error_rate_threshold = error_rate_threshold
